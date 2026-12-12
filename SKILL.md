@@ -68,6 +68,7 @@ python3 "$SKILL_DIR/scripts/library.py" ingest /路径/书籍.pdf --title "书�
 - 新获取章节之间默认随机等待 3～7 秒；最后一章、命中缓存和纯本地转换不额外等待。页面加载与正文完整性检查仍正常执行。随机间隔是节奏设置，不代表已验证的防封阈值。
 - meta.json 是权威书目信息与预期目录；manifest.json 是可重建的本地产物、覆盖和校验状态。命令输出合并两者，文件不重复维护书名作者。详见 [references/architecture.md](references/architecture.md)。
 - catalogue_complete 仅表示目录覆盖检查通过，completeness=unverified 不保证逐字、图表和原版排版一致。缺章交付 book.partial.*，报告获取数量和缺失。
+- **原版排版 EPUB**：阅读器每页绘制前会把出版社原始 XHTML 短暂放进 `.preRenderContent`，导出时按章存为 `chapters/NNNN-<uid>.prerender.json`。全部章节下载后运行 `python3 "$SKILL_DIR/scripts/original_epub.py" /书籍目录` 生成 `book.original.epub`：保留出版社段落样式、行内样式（加粗/上标/楷体）、插图、列表和样式表，弹出式注释转为 EPUB 3 脚注。某章原版排版字数少于 Canvas 正文、或插图下载失败时拒绝生成；未下完可加 `--partial` 生成 `book.original.partial.epub`。Canvas 会把"——"绘成单个"—"，原版排版没有此问题。输出的每章 `text_differences` 列出 Canvas 正文与原版排版的其余差异（已忽略破折号），新书出现非零项时先看例子再交付。
 
 ## 网上兜底
 

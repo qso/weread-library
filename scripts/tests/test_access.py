@@ -131,6 +131,21 @@ class ExportAccessTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(export_runner,"Reader",return_value=self.reader),patch.object(export_runner,"emit"):
             return await export_runner.execute(self.args)
 
+    async def test_publisher_markup_snapshot_is_saved_beside_the_chapter(self):
+        pre={"chunks":["<p class=\"content\">正文</p>"],"style":".readerChapterContent .content{text-indent:2em}"}
+        calls=[]
+        async def side(*a, **k):
+            calls.append(1)
+            if len(calls)==1:
+                self.reader.last_prerender=pre
+                return "这是已取得的完整免费章节。"*12
+            raise runtime.Failure("ACCESS_LIMITED","试读结束",access={"reason":"membership_required","trial_ended":True})
+        self.reader.chapter=AsyncMock(side_effect=side)
+        await self.execute()
+        saved=list((self.book/"chapters").glob("*.prerender.json"))
+        self.assertEqual(len(saved),1)
+        self.assertEqual(runtime.read_json(saved[0])["chunks"],pre["chunks"])
+
     async def test_gate_keeps_partial_book_without_checkpoint_or_fake_full_text(self):
         result=await self.execute()
         self.assertFalse(result["ok"])
@@ -198,6 +213,194 @@ class ExportAccessTests(unittest.IsolatedAsyncioTestCase):
             text=await reader.chapter(reader_hash("53"),"2")
         reader.use_scroll_reader.assert_awaited_once()
         self.assertEqual(text,chapter["text"])
+
+    def paging_reader(self, screens):
+        with patch.object(export_runner,"DATA_HOME",self.root):
+            reader=export_runner.Reader("test")
+        reader.page=unittest.mock.Mock(); reader.page.goto=AsyncMock(); reader.page.evaluate=AsyncMock()
+        reader.page.url="https://weread.qq.com/web/reader/"+reader_hash("53")+"k"+reader_hash("2")
+        button=unittest.mock.Mock(); button.click=AsyncMock()
+        handle=unittest.mock.Mock(); handle.asElement=unittest.mock.Mock(return_value=button)
+        reader.page.evaluateHandle=AsyncMock(return_value=handle)
+        reader.screen=AsyncMock(side_effect=screens)
+        return reader, button
+
+    async def test_stray_next_page_after_whole_chapter_returns_without_clicking(self):
+        # Observed: page one held all 10629 catalogue words yet the footer still said 下一页.
+        page={"text":"整章正文"*500,"ready":True,"buttons":["下一页"]}
+        reader,button=self.paging_reader([page]*10)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=2000)
+        self.assertEqual(text,page["text"])
+        button.click.assert_not_awaited()
+
+    async def test_page_that_never_paints_stops_quickly_when_text_is_short(self):
+        page={"text":"前半章"*100,"ready":True,"buttons":["下一页"]}
+        blank={"text":"","ready":False,"buttons":["下一页"]}
+        reader,button=self.paging_reader([page]*4+[blank]*50)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            with self.assertRaises(runtime.Failure) as raised:
+                await reader.chapter(reader_hash("53"),"2",expected_words=2000,page_wait=0)
+        self.assertEqual(raised.exception.code,"PAGE_STUCK")
+        button.click.assert_awaited_once()
+
+    async def test_without_catalogue_count_never_shortcuts_and_stuck_page_fails(self):
+        page={"text":"前半章"*100,"ready":True,"buttons":["下一页"]}
+        blank={"text":"","ready":False,"buttons":["下一页"]}
+        reader,button=self.paging_reader([page]*4+[blank]*50)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            with self.assertRaises(runtime.Failure) as raised:
+                await reader.chapter(reader_hash("53"),"2",expected_words=0,page_wait=0)
+        self.assertEqual(raised.exception.code,"PAGE_STUCK")
+        button.click.assert_awaited_once()
+
+    async def test_real_multi_page_chapter_is_joined_with_a_pointer_click(self):
+        one={"text":"第一页"*100,"ready":True,"buttons":["下一页"]}
+        two={"text":"第二页"*100,"ready":True,"buttons":["下一章"]}
+        reader,button=self.paging_reader([one]*4+[two]*6)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=600)
+        self.assertEqual(text,one["text"]+"\n\n"+two["text"])
+        button.click.assert_awaited_once()
+
+    async def test_short_real_tail_page_is_still_fetched(self):
+        # Page one holds 95% of the catalogue count; the 5% tail page must not be dropped.
+        one={"text":"甲"*950,"ready":True,"buttons":["下一页"]}
+        two={"text":"乙"*50,"ready":True,"buttons":["下一章"]}
+        reader,button=self.paging_reader([one]*4+[two]*6)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=1000)
+        self.assertEqual(text,one["text"]+"\n\n"+two["text"])
+        button.click.assert_awaited_once()
+
+    async def test_painted_next_page_that_is_slow_to_settle_is_not_called_stuck(self):
+        one={"text":"第一页"*100,"ready":True,"buttons":["下一页"]}
+        settling={"text":"第二页"*100,"ready":False,"buttons":["下一章"]}
+        two={"text":"第二页"*100,"ready":True,"buttons":["下一章"]}
+        reader,button=self.paging_reader([one]*4+[settling]*5+[two]*6)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=600,page_wait=0)
+        self.assertEqual(text,one["text"]+"\n\n"+two["text"])
+
+    async def test_unclickable_next_button_fails_the_chapter_not_the_run(self):
+        page={"text":"前半章"*100,"ready":True,"buttons":["下一页"]}
+        blank={"text":"","ready":False,"buttons":["下一页"]}
+        reader,button=self.paging_reader([page]*4+[blank]*50)
+        button.click.side_effect=export_runner.pyppeteer.errors.PyppeteerError("Node is either not visible or not an HTMLElement")
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            with self.assertRaises(runtime.Failure) as raised:
+                await reader.chapter(reader_hash("53"),"2",expected_words=2000,page_wait=0)
+        self.assertEqual(raised.exception.code,"PAGE_STUCK")
+
+    async def test_chapter_opened_on_its_last_page_rewinds_and_collects_from_page_one(self):
+        # Observed: the reader opened a 11901-word chapter directly on its 1767-word last page.
+        last={"text":"末页"*100,"ready":True,"buttons":["上一页","下一章"]}
+        first={"text":"首页"*400,"ready":True,"buttons":["下一页"]}
+        reader,button=self.paging_reader([last]*6+[first]*5+[last]*6)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=1000)
+        self.assertEqual(text,first["text"]+"\n\n"+last["text"])
+        self.assertEqual(button.click.await_count,2)
+        labels=[c.args[1] for c in reader.page.evaluateHandle.await_args_list]
+        self.assertEqual(labels,["上一页","下一页"])
+
+    async def test_rewind_happens_once_and_short_chapter_is_left_to_quality_check(self):
+        last={"text":"末页"*100,"ready":True,"buttons":["上一页","下一章"]}
+        first={"text":"首页"*100,"ready":True,"buttons":["下一页"]}
+        reader,button=self.paging_reader([last]*6+[first]*5+[last]*6+[first]*20)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=5000)
+        self.assertEqual(text,first["text"]+"\n\n"+last["text"])
+        self.assertEqual(button.click.await_count,2)
+
+    async def test_context_swap_during_page_turn_is_retried_not_fatal(self):
+        last={"text":"末页"*100,"ready":True,"buttons":["上一页","下一章"]}
+        first={"text":"首页"*400,"ready":True,"buttons":["下一页"]}
+        swap=export_runner.pyppeteer.errors.ElementHandleError("Evaluation failed: Error: Execution context was destroyed, most likely because of a navigation.")
+        reader,button=self.paging_reader([last]*6+[swap]+[first]*5+[last]*6)
+        reader.page.evaluateHandle.side_effect=[swap, reader.page.evaluateHandle.return_value]
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=1000,page_wait=30)
+        self.assertEqual(text,first["text"]+"\n\n"+last["text"])
+
+    async def test_reader_load_failure_retries_twice_then_stops_clearly(self):
+        failed={"text":"","ready":False,"buttons":[],"body":"加载失败，请点击重试"}
+        reader,button=self.paging_reader([failed]*400)
+        clock=iter(range(0,100000,3))
+        with patch.object(asyncio,"sleep",new=AsyncMock()), patch.object(export_runner.time,"monotonic",side_effect=lambda: next(clock)):
+            with self.assertRaises(runtime.Failure) as raised:
+                await reader.chapter(reader_hash("53"),"2",expected_words=100,timeout=10**6)
+        self.assertEqual(raised.exception.code,"LOAD_FAILED")
+        retries=[c for c in reader.page.evaluate.await_args_list if "重试" in c.args[0]]
+        self.assertEqual(len(retries),2)
+
+    async def test_reader_recovers_after_one_load_failure(self):
+        failed={"text":"","ready":False,"buttons":[],"body":"加载失败，请点击重试"}
+        ok={"text":"正文"*100,"ready":True,"buttons":["下一章"],"body":""}
+        reader,button=self.paging_reader([failed]*4+[ok]*8)
+        clock=iter(range(0,100000,3))
+        with patch.object(asyncio,"sleep",new=AsyncMock()), patch.object(export_runner.time,"monotonic",side_effect=lambda: next(clock)):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=200,timeout=10**6)
+        self.assertEqual(text,ok["text"])
+
+    async def test_short_two_page_chapter_is_not_cut_by_the_minimum_slack(self):
+        # 300 catalogue words: page one with 262 must not count as the whole chapter.
+        one={"text":"甲"*262,"ready":True,"buttons":["下一页"]}
+        two={"text":"乙"*38,"ready":True,"buttons":["下一章"]}
+        reader,button=self.paging_reader([one]*4+[two]*6)
+        with patch.object(asyncio,"sleep",new=AsyncMock()):
+            text=await reader.chapter(reader_hash("53"),"2",expected_words=300)
+        self.assertEqual(text,one["text"]+"\n\n"+two["text"])
+
+
+class ReflowTests(unittest.TestCase):
+    WIDE = "这是一行宽度已经排满到页面边缘的中文正文内容用于测试折行合并"  # 30 wide chars
+
+    def chapter(self, extra=""):
+        body = "\n\n".join(self.WIDE + "\n" + self.WIDE + "\n结尾短行。" for _ in range(6))
+        return "# 前言\n\n## 前言\n\n" + body + extra
+
+    def test_wrapped_lines_are_joined_and_short_last_line_kept_in_paragraph(self):
+        out = corpus.reflow("前言", self.chapter())
+        self.assertIn(self.WIDE + self.WIDE + "结尾短行。", out)
+        self.assertNotIn(self.WIDE + "\n", out)
+
+    def test_repeated_title_heading_and_zero_width_spaces_are_dropped(self):
+        out = corpus.reflow("前言", self.chapter().replace("。", "\u200b。"))
+        self.assertEqual(out.count("前言"), 1)
+        self.assertNotIn("\u200b", out)
+
+    def test_short_label_lines_are_not_joined(self):
+        out = corpus.reflow("前言", self.chapter("\n\n书名：某书\n作者：某人"))
+        self.assertIn("书名：某书\n作者：某人", out)
+
+    def test_rights_page_with_few_lines_is_left_alone(self):
+        page = "# 版权信息\n\n书名：一本用于测试的示例图书：副标题\n作者：示例作者\n\n本书由某公司授权微信读书进行制作与发行\n版权所有 · 侵权必究"
+        out = corpus.reflow("版权信息", page)
+        self.assertIn("制作与发行\n版权所有", out)
+        self.assertIn("副标题\n作者：示例作者", out)
+
+    def test_latin_words_across_a_wrap_keep_a_space(self):
+        text = self.chapter("\n\n" + self.WIDE[:-4] + "of world\nReligions met")
+        self.assertIn("of world Religions", corpus.reflow("前言", text))
+
+
+class BrowserScriptSyntaxTests(unittest.TestCase):
+    def test_page_scripts_parse_as_javascript(self):
+        # Page scripts are mocked in the other tests, so check their syntax with Node.
+        import inspect, re as regex, subprocess
+        node = runtime.node_path()
+        if not node:
+            self.skipTest("node unavailable")
+        source = inspect.getsource(export_runner)
+        quote = '"' * 3
+        bodies = regex.findall(quote + r"(\(\w*\)\s*=>.*?)" + quote, source, regex.S)
+        self.assertGreaterEqual(len(bodies), 3)
+        for body in bodies:
+            js = eval(quote + body + quote)  # same escapes Python applies at runtime
+            r = subprocess.run([node, "-e", "new Function('return (' + process.argv[1] + ')')", js],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
 
 
 if __name__=="__main__":
