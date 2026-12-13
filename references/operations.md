@@ -36,6 +36,8 @@ Omni 凭据仍在 ~/.config/weread/accounts/<account>/，尊重 WEREAD_CONFIG_DI
 | UNSUPPORTED_READER | 网页明确要求 App 阅读；不承诺网页可导出，可在用户同意后找其他版本 |
 | BOOK_ID_MISMATCH / CATALOGUE_CHANGED | inspect/probe 核对书籍和目录，不覆盖成另一本书 |
 | CHAPTER_TIMEOUT / INCOMPLETE_CHAPTER | 检查实际阅读器，保留缓存，有明确新线索才续试一次 |
+| PAGE_STUCK | 点击翻页后 15 秒内没有新内容；保留缓存，检查真实页面，不要反复重试 |
+| LOAD_FAILED | 页面显示「加载失败，请点击重试」，已自动重试两次；多见于短时间请求过多，停止并隔段时间再试 |
 | LOGIN_UI_CHANGED / READER_UI_CHANGED | 观察真实页面后修复，不能随机点击 |
 | READER_LAYOUT_UNSUPPORTED | 后台切换阅读模式未成功；停止并检查真实 UI，不把双页内容混成一章 |
 | OCR_REQUIRED | 扫描 PDF 需要 OCR；不自动上传外部服务 |

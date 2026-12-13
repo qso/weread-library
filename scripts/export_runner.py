@@ -243,6 +243,8 @@ class Reader:
           const capture=h && !horizontal ? h.snapshot() : {};
           const content=s=>elements(s).map(e=>e.innerText).join(' ').slice(0,4000);
           const buttons=elements('button.readerFooter_button').map(e=>e.innerText.trim());
+          // 上一页 can sit outside the footer row (observed on a chapter opened at its last page).
+          for (const e of elements('button')) { const t=e.innerText.trim(); if (t==='上一页' && !buttons.includes(t)) buttons.push(t); }
           const walls='.readerPayWall, .payDialog, .payChapterDialog, .wr_horizontal_reader_needPay_container';
           const dialogs=content('[role=dialog], .dialog, .wr_dialog, .login_dialog_content');
           return {text:capture.markdown||'',ready:!!capture.complete,overflow:!!capture.overflow,buttons,dialogs,horizontal_reader:horizontal,
@@ -277,18 +279,52 @@ class Reader:
                 await asyncio.sleep(0.5)
         raise Failure("READER_LAYOUT_UNSUPPORTED", "未能切换到可核验的滚动阅读模式，已停止，未把双页混合内容记为一个章节。")
 
-    async def chapter(self, ident, uid, last=False, timeout=150):
+    async def finish(self, ident, uid, pages):
+        try:
+            self.last_prerender = await self.page.evaluate(
+                "() => window.__wereadLibraryCapture ? window.__wereadLibraryCapture.prerender() : null")
+        except pyppeteer.errors.PyppeteerError:
+            self.last_prerender = None
+        current = urlparse(self.page.url).path.rsplit("/",1)[-1]
+        if current != ident + "k" + wr_hash(str(uid)):
+            raise Failure("CHAPTER_REDIRECTED", "阅读器跳转到其他章节，未将内容记入原章节。", requested_chapter=str(uid))
+        return "\n\n".join(pages)
+
+    async def press(self, label):
+        """Reset the capture and real-pointer-click the footer button with this label."""
+        try:
+            button = await self.page.evaluateHandle("""(label) => {
+              const h=window.__wereadLibraryCapture; if (h) h.reset();
+              const visible=e=>e.getClientRects().length>0;
+              const all=[...document.querySelectorAll('button')].filter(visible);
+              return all.find(e=>e.classList.contains('readerFooter_button')&&e.innerText.trim()===label)
+                || all.find(e=>e.innerText.trim()===label) || null;
+            }""", label)
+            element = button.asElement() if button else None
+            if element:
+                # Real pointer click, as in use_scroll_reader; synthetic clicks may be ignored.
+                await element.click()
+        except pyppeteer.errors.PyppeteerError:
+            pass  # a page swap or unclickable button ends as PAGE_STUCK, not an aborted run
+
+    async def chapter(self, ident, uid, last=False, timeout=150, expected_words=0, page_wait=15):
         await self.page.goto(f"https://weread.qq.com/web/reader/{ident}k{wr_hash(str(uid))}",
                              {"waitUntil": "domcontentloaded", "timeout": 45000})
         deadline, pages, previous, stable, latest = time.monotonic()+timeout, [], None, 0, None
-        scrolled, previous_gate = False, None
+        scrolled, previous_gate, clicked_at, rewinding, rewinds = False, None, None, False, 0
+        load_retries, load_failed_at = 0, None
+        # The catalogue wordCount roughly equals non-whitespace characters of the body
+        # (a captured preface was 0.5% short). Allow 1% (at least 40 chars, at most 5%)
+        # so a short real tail page is still fetched rather than silently dropped.
+        slack = min(max(40, expected_words*0.01), expected_words*0.05)
+        covered = lambda parts: expected_words > 0 and sum(len(re.sub(r"\s", "", p)) for p in parts) >= expected_words - slack
         while time.monotonic() < deadline:
             try:
                 state = await self.screen()
-            except pyppeteer.errors.NetworkError as e:
-                if "context" not in str(e).lower():
+            except (pyppeteer.errors.NetworkError, pyppeteer.errors.ElementHandleError) as e:
+                if not re.search(r"context|destroyed|navigat|target closed", str(e), re.I):
                     raise
-                # SPA redirects can replace the context after DOMContentLoaded.
+                # SPA redirects and page turns can replace the context mid-evaluation.
                 await asyncio.sleep(1)
                 continue
             if state.get("overflow"):
@@ -309,6 +345,31 @@ class Reader:
                 pages, previous, stable, latest, scrolled = [], None, 0, None, False
                 continue
             text = state["text"].strip()
+            if not text and re.search(r"加载失败", state.get("body", "")):
+                # Observed after many requests: "加载失败，请点击重试". Retry twice, then stop
+                # instead of waiting out the timeout (it may be throttling).
+                load_failed_at = load_failed_at or time.monotonic()
+                if time.monotonic() - load_failed_at >= 5:
+                    if load_retries >= 2:
+                        raise Failure("LOAD_FAILED", "微信读书页面连续加载失败，可能被限流；已停止，请稍后再试。",
+                                      chapter_id=str(uid))
+                    load_retries += 1; load_failed_at = None
+                    try:
+                        await self.page.evaluate("""() => { const e=[...document.querySelectorAll('a,button,span,div')]
+                          .find(x=>x.children.length===0 && /重试/.test(x.innerText||'')); if (e) e.click(); }""")
+                    except pyppeteer.errors.PyppeteerError:
+                        pass
+                await asyncio.sleep(1)
+                continue
+            load_failed_at = None
+            if clicked_at is not None and text and hashlib.sha256(text.encode()).hexdigest() != previous:
+                clicked_at = None  # the next page painted; normal stability rules apply again
+            if clicked_at is not None and (not text or not state["ready"] or hashlib.sha256(text.encode()).hexdigest() == previous) and time.monotonic()-clicked_at > page_wait:
+                # The reader may keep a 下一页 button without painting anything new
+                # (observed when page one already held the whole chapter). Fail fast instead
+                # of waiting out the chapter timeout; covered chapters returned before the click.
+                raise Failure("PAGE_STUCK", "翻页后阅读器没有绘制新内容，缓存已保留。",
+                              chapter_id=str(uid), pages=len(pages))
             fingerprint = hashlib.sha256(text.encode()).hexdigest()
             stable = stable + 1 if text and fingerprint == latest else 0
             latest = fingerprint
@@ -320,16 +381,27 @@ class Reader:
                 scrolled = True
                 await asyncio.sleep(1)
                 continue
+            if rewinding:
+                # Walk back to the chapter's first page before collecting forward.
+                if "上一页" in state["buttons"] and rewinds < 20:
+                    if fingerprint == previous:
+                        await asyncio.sleep(1); continue
+                    previous = fingerprint; rewinds += 1
+                    await self.press("上一页")
+                    clicked_at = time.monotonic()
+                    stable, latest, scrolled = 0, None, False
+                    await asyncio.sleep(1)
+                    continue
+                rewinding, previous = False, None
             if "下一页" in state["buttons"]:
                 if fingerprint == previous:
                     # A clicked page must produce changed content; don't repeatedly click through it.
                     await asyncio.sleep(1); continue
                 pages.append(text); previous = fingerprint
-                await self.page.evaluate("""() => {
-                  const h=window.__wereadLibraryCapture; h.reset();
-                  const b=[...document.querySelectorAll('button.readerFooter_button')].find(e=>e.innerText.trim()==='下一页');
-                  if(b)b.click();
-                }""")
+                if covered(pages):
+                    return await self.finish(ident, uid, pages)
+                await self.press("下一页")
+                clicked_at = time.monotonic()
                 stable, latest, scrolled = 0, None, False
                 await asyncio.sleep(1)
                 continue
@@ -337,12 +409,14 @@ class Reader:
             # The real last-page label is spaced ("全 书 完") and has no footer button.
             finished = finished or (last and bool(re.search(r"全\s*书\s*完|已读完|阅读完成", state["body"])))
             if finished:
-                current = urlparse(self.page.url).path.rsplit("/",1)[-1]
-                if current != ident + "k" + wr_hash(str(uid)):
-                    raise Failure("CHAPTER_REDIRECTED", "阅读器跳转到其他章节，未将内容记入原章节。", requested_chapter=str(uid))
                 if not pages or text != pages[-1]:
                     pages.append(text)
-                return "\n\n".join(pages)
+                if expected_words and not covered(pages) and "上一页" in state["buttons"] and not rewinds:
+                    # The reader can open a chapter on a later page (observed: it landed on the
+                    # last page of a two-page chapter). Rewind once and collect from page one.
+                    rewinding, pages = True, []
+                    continue
+                return await self.finish(ident, uid, pages)
             if state["buttons"]:
                 raise Failure("READER_UI_CHANGED", "阅读器出现未知的章节结束按钮，未把当前内容认作完整章节。")
             await asyncio.sleep(1)
@@ -425,7 +499,7 @@ async def execute(args):
             else:
                 for attempt in range(2):
                     try:
-                        text = await reader.chapter(ident, uid, last=i==len(meta["chapters"]))
+                        text = await reader.chapter(ident, uid, last=i==len(meta["chapters"]), expected_words=chapter.get("words",0))
                         break
                     except (pyppeteer.errors.TimeoutError, pyppeteer.errors.NetworkError):
                         if attempt:
@@ -438,6 +512,11 @@ async def execute(args):
                 atomic_text(path.with_suffix(".suspect.md"), text)
                 raise Failure("INCOMPLETE_CHAPTER", "检测到可能缺失的章节正文，未计入完整章节。", chapter=chapter["title"], issues=q["issues"])
             atomic_text(path, text)
+            pre = getattr(reader, "last_prerender", None)
+            if isinstance(pre, dict) and pre.get("chunks"):
+                # Publisher markup snapshots; kept beside the chapter, outside its checksum.
+                write_json(directory / "chapters" / f"{path.stem}.prerender.json", pre)
+            reader.last_prerender = None
             checkpoints[uid] = {"finished": True, "sha256": hashlib.sha256(text.encode()).hexdigest(), "captured_at": stamp()}
             write_json(directory / "checkpoints.json", checkpoints)
             processed += 1
@@ -457,7 +536,9 @@ async def execute(args):
                     failure["ui_diagnostic_path"] = str(diagnostic)
     except Exception as e:
         # No raw browser exception/HTML/Cookie output.
-        failure = {"code": "BROWSER_ERROR", "message": "后台阅读器未完成；请根据诊断结果检查网络或页面变化。", "error_type": type(e).__name__}
+        failure = {"code": "BROWSER_ERROR", "message": "后台阅读器未完成；请根据诊断结果检查网络或页面变化。", "error_type": type(e).__name__,
+                   # First line only, capped; browser JS errors, never page HTML or cookies.
+                   "error_detail": re.sub(r"\s+", " ", str(e).splitlines()[0] if str(e) else "")[:160]}
     finally:
         await reader.close()
     result = {"ok": failure is None}

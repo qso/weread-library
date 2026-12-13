@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import unicodedata
 import sqlite3
 import zipfile
 import xml.etree.ElementTree as ET
@@ -156,6 +157,38 @@ def tokens(text):
     return out
 
 
+def _display_width(line):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line)
+
+
+def reflow(title, text):
+    """Deliverable text for canvas captures: the reader wraps lines at the page edge and
+    capture keeps those wraps. Join lines that reach the chapter's full line width, keep
+    shorter lines (labels, verse), drop zero-width spaces and a repeated title heading."""
+    text = text.replace("\u200b", "")
+    text = re.sub(r"\A(#\s+(.+?)\n\s*\n)#{2,6}\s+\2[ \t]*\n", r"\1", text)
+    widths = sorted(_display_width(line) for block in re.split(r"\n\s*\n", text)
+                    if "\n" in block.strip() for line in block.strip().split("\n")[:-1])
+    if len(widths) < 10:
+        return text  # too few wrapped lines (e.g. a rights page) to know the full width
+    full = widths[int(len(widths) * 0.8)]
+    blocks = []
+    for block in re.split(r"(\n\s*\n)", text):
+        lines = block.split("\n")
+        if block.strip() == "" or block.lstrip().startswith(("#", "!", "```")) or len(lines) < 2:
+            blocks.append(block); continue
+        out = lines[0]
+        for line in lines[1:]:
+            previous = out.rsplit("\n", 1)[-1]
+            if _display_width(previous) >= full * 0.9:
+                latin = re.search(r"[A-Za-z0-9,.;:!?)]$", previous) and re.match(r"[A-Za-z0-9(]", line)
+                out += (" " if latin else "") + line
+            else:
+                out += "\n" + line
+        blocks.append(out)
+    return "".join(blocks)
+
+
 def to_xhtml(title, text):
     blocks = []
     for paragraph in re.split(r"\n\s*\n", text):
@@ -294,7 +327,8 @@ def _build(directory, formats=None):
             verified = point.get("finished") is True and point.get("sha256") == fingerprint
             entry.update(q, sha256=fingerprint, finished=verified, status="captured" if verified and not q["issues"] else "suspect")
             if (q["body_characters"] or q["image_count"]) and "access_prompt" not in q["issues"]:
-                available.append((chapter["title"], text))
+                available.append((chapter["title"], reflow(chapter["title"], text)
+                                  if str(meta.get("reader", "")).startswith("builtin-canvas") else text))
                 for start, end, excerpt in chunk_text(text):
                     chunks.append({"chunk_id": f"{uid}:{start}-{end}", "chapter_index": i,
                                    "chapter_id": uid, "chapter_title": chapter["title"], "path": str(file),

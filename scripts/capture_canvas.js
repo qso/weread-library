@@ -32,6 +32,26 @@
     return answer;
   };
 
+  // The reader briefly places the publisher's own chapter markup in .preRenderContent
+  // before painting it. Keep each distinct snapshot (and its stylesheet) as the source
+  // for an original-format edition; the canvas text stays the completeness reference.
+  const prerendered = [], prerenderSeen = new Set();
+  let prerenderStyle = '';
+  const grabPrerender = () => {
+    for (const el of document.querySelectorAll('.preRenderContent')) {
+      const markup = el.innerHTML;
+      if (markup && markup.length > 50 && !prerenderSeen.has(markup)) {
+        prerenderSeen.add(markup); prerendered.push(markup);
+        if (prerendered.length > 50) prerendered.shift();
+      }
+    }
+    if (!prerenderStyle) {
+      const style = document.querySelector('.preRenderContainer style');
+      if (style) prerenderStyle = style.textContent;
+    }
+  };
+  new MutationObserver(grabPrerender).observe(document, {childList:true, subtree:true});
+
   const median = numbers => {
     const sorted = numbers.slice().sort((a,b) => a-b);
     return sorted.length ? sorted[Math.floor(sorted.length/2)] : 20;
@@ -108,5 +128,6 @@
       bounds:{top:canvas.getBoundingClientRect().top,width:canvas.getBoundingClientRect().width,height:canvas.getBoundingClientRect().height},
       first:[...records.values()].slice(0,2),last:[...records.values()].slice(-2),runs:records.size
     })); },
+    prerender() { grabPrerender(); return {chunks:prerendered.slice(), style:prerenderStyle}; },
     reset() { surfaces.clear(); paintedAt=performance.now(); overflow=false; }};
 })();
